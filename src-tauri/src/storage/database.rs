@@ -2,6 +2,9 @@ use rusqlite::{Connection, Result, params};
 use std::path::Path;
 use std::sync::Mutex;
 
+/// Current `PRAGMA user_version` (1: Phase 4 entity groups; 2: Phase 5 training runs).
+pub const SCHEMA_VERSION: i64 = 2;
+
 pub struct Database {
     conn: Mutex<Connection>,
 }
@@ -175,6 +178,33 @@ impl Database {
                 COMMIT;
             ")?;
         }
+        if version < 2 {
+            // Phase 5: history of detector training / evaluation runs.
+            // Metadata only: `metrics` is JSON of counts, durations and
+            // scores; no document text is ever stored here (the training
+            // data is rebuilt from `redactions` + `document_pages`).
+            conn.execute_batch("
+                BEGIN;
+                CREATE TABLE IF NOT EXISTS finetune_runs (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    base_model TEXT NOT NULL,
+                    adapter_id TEXT,
+                    status TEXT NOT NULL,
+                    outcome TEXT,
+                    metrics TEXT
+                );
+                PRAGMA user_version = 2;
+                COMMIT;
+            ")?;
+        }
+        // A run cannot survive an app restart.
+        conn.execute(
+            "UPDATE finetune_runs SET status = 'interrupted', finished_at = ?1 WHERE status = 'running'",
+            params![chrono::Utc::now().to_rfc3339()],
+        )?;
 
         Ok(())
     }
@@ -621,6 +651,55 @@ impl Database {
         Ok(())
     }
 
+    // ─── Detector training runs (Phase 5) ───
+
+    pub fn insert_finetune_run(&self, id: &str, kind: &str, base_model: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO finetune_runs (id, kind, started_at, base_model, status) VALUES (?1, ?2, ?3, ?4, 'running')",
+            params![id, kind, chrono::Utc::now().to_rfc3339(), base_model],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_finetune_run(
+        &self,
+        id: &str,
+        status: &str,
+        outcome: Option<&str>,
+        adapter_id: Option<&str>,
+        metrics: &serde_json::Value,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE finetune_runs SET status = ?1, outcome = ?2, adapter_id = COALESCE(?3, adapter_id), metrics = ?4, finished_at = ?5 WHERE id = ?6",
+            params![status, outcome, adapter_id, metrics.to_string(), chrono::Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_finetune_runs(&self, limit: i64) -> Result<Vec<FinetuneRunRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, started_at, finished_at, base_model, adapter_id, status, outcome, metrics
+             FROM finetune_runs ORDER BY started_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(FinetuneRunRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                started_at: r.get(2)?,
+                finished_at: r.get(3)?,
+                base_model: r.get(4)?,
+                adapter_id: r.get(5)?,
+                status: r.get(6)?,
+                outcome: r.get(7)?,
+                metrics: r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str(&s).ok()),
+            })
+        })?;
+        rows.collect()
+    }
+
     // ─── Audit Log ───
 
     pub fn insert_audit_log(&self, document_id: Option<&str>, action: &str, details: Option<&str>) -> Result<()> {
@@ -702,6 +781,24 @@ pub struct OcrPageRow {
     pub blocks: Option<i64>,
     pub duration_ms: Option<i64>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinetuneRunRow {
+    pub id: String,
+    /// train | evaluate
+    pub kind: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub base_model: String,
+    pub adapter_id: Option<String>,
+    /// running | completed | failed | cancelled | interrupted
+    pub status: String,
+    /// activated | kept | rejected | warning
+    pub outcome: Option<String>,
+    /// Counts, durations and scores only.
+    pub metrics: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

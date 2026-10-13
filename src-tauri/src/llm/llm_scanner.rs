@@ -85,6 +85,11 @@ pub enum PromptVersion {
     /// Phase 3: inclusion and exclusion rules, category glossary, three
     /// examples (EN/ES/PT) that each contain things *not* to extract.
     P3,
+    /// Phase 5, used with a fine-tuned LoRA adapter: the P3 system prompt
+    /// without the worked examples. Adapters are trained on exactly this
+    /// format (the user's own reviewed chunks take the examples' place),
+    /// which also keeps training sequences short.
+    Lora,
 }
 
 /// The prompt Layer 3 uses in the app.
@@ -95,12 +100,14 @@ impl PromptVersion {
         match self {
             PromptVersion::P1b => "p1b",
             PromptVersion::P3 => "p3",
+            PromptVersion::Lora => "p5-lora",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "p1b" => Some(PromptVersion::P1b),
             "p3" => Some(PromptVersion::P3),
+            "p5-lora" => Some(PromptVersion::Lora),
             _ => None,
         }
     }
@@ -143,6 +150,7 @@ Categories: PersonName, CompanyName, Address, Email, PhoneNumber, Date (any cale
 /// Worked examples sent as prior user/assistant turns.
 fn few_shots(v: PromptVersion) -> Vec<(String, Value)> {
     match v {
+        PromptVersion::Lora => Vec::new(),
         PromptVersion::P1b => vec![(
             "The tenant, Robert Klein, of 12 Oak Lane, Springfield, signed the lease with Acme Holdings LLC on behalf of client A-5521.".into(),
             json!({"entities": [
@@ -203,7 +211,7 @@ pub fn user_prompt(chunk_text: &str) -> String {
 pub fn messages(v: PromptVersion, chunk_text: &str) -> Vec<(&'static str, String)> {
     let system = match v {
         PromptVersion::P1b => system_prompt_p1b(),
-        PromptVersion::P3 => SYSTEM_P3.to_string(),
+        PromptVersion::P3 | PromptVersion::Lora => SYSTEM_P3.to_string(),
     };
     let mut out = vec![("system", system)];
     for (u, a) in few_shots(v) {
