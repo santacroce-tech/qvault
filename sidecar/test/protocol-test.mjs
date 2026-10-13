@@ -6,10 +6,11 @@
 // Optional env (model-dependent checks are skipped when unset):
 //   QVAC_OCR_DETECTOR, QVAC_OCR_RECOGNIZER  absolute .gguf paths
 //   QVAC_LLM                                absolute .gguf path
+//   QVAC_LLM_FT                             a Qwen3 Q8_0 .gguf: tiny real LoRA run + adapter load
 //   QVAC_SIDECAR_BIN                        bare binary (default: node_modules)
 //   QVAC_SIDECAR_WORKER                     worker.js (default: ../worker.js)
 import { spawn, execFileSync } from 'node:child_process'
-import { mkdtempSync, existsSync } from 'node:fs'
+import { mkdtempSync, existsSync, writeFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -72,6 +73,33 @@ assert.equal((await rpc('loadModel', { path: 'relative/model.gguf', type: 'llm' 
 assert.equal((await rpc('loadModel', { path: '/nope.gguf', type: 'llm', config: { 'rpc-servers': '1.2.3.4:50052' } })).error.code, 'BAD_PARAMS')
 assert.equal((await rpc('assessFit', { path: 'pear://abc/model.gguf', type: 'llm' })).error.code, 'BAD_PARAMS')
 console.log('allow-list / path validation ok')
+
+// finetune: parameter validation (no model needed: rejected before QVAC).
+{
+  const dir = mkdtempSync(join(tmpdir(), 'qvac-ft-params-'))
+  const tr = join(dir, 'train.jsonl')
+  const va = join(dir, 'val.jsonl')
+  writeFileSync(tr, '{}\n')
+  writeFileSync(va, '{}\n')
+  const ok = { modelId: 'x', trainPath: tr, validationPath: va, outputPath: join(dir, 'a.gguf') }
+  const bad = async (p, what) => {
+    const r = await rpc('finetune', p)
+    assert.equal(r.error && r.error.code, 'BAD_PARAMS', `${what}: ${JSON.stringify(r)}`)
+  }
+  await bad({ ...ok, trainPath: 'https://example.com/t.jsonl' }, 'url train')
+  await bad({ ...ok, trainPath: 'train.jsonl' }, 'relative train')
+  await bad({ ...ok, validationPath: tr }, 'same file')
+  await bad({ ...ok, outputPath: join(dir, 'a.bin') }, 'not .gguf')
+  await bad({ ...ok, outputPath: join(dir, 'missing', 'a.gguf') }, 'no parent')
+  await bad({ ...ok, outputPath: 'pear://abc/a.gguf' }, 'pear output')
+  await bad({ ...ok, options: { chatTemplatePath: '/tmp/t.jinja' } }, 'template key')
+  await bad({ ...ok, options: { checkpointSaveDir: '/tmp' } }, 'checkpoint key')
+  await bad({ ...ok, options: { numberOfEpochs: 1000 } }, 'epochs range')
+  await bad({ ...ok, options: { learningRate: 0 } }, 'lr zero')
+  await bad({ ...ok, options: { loraModules: 'attn_q;rm -rf' } }, 'modules')
+  await bad({ ...ok, options: { batchSize: 100, microBatchSize: 64 } }, 'batch multiple')
+  console.log('finetune validation ok')
+}
 
 const det = process.env.QVAC_OCR_DETECTOR
 const rec = process.env.QVAC_OCR_RECOGNIZER
@@ -147,6 +175,75 @@ if (llm && existsSync(llm)) {
   await rpc('unloadModel', { modelId: load.result.modelId })
 } else {
   console.log('skip LLM (set QVAC_LLM)')
+}
+
+// finetune: a tiny real LoRA run (a few steps), then load the adapter.
+const ftModel = process.env.QVAC_LLM_FT
+if (ftModel && existsSync(ftModel)) {
+  const dir = mkdtempSync(join(tmpdir(), 'qvac-ft-run-'))
+  const sys = 'Extract personal data. Reply with JSON only.'
+  const names = ['Ana Ribeiro', 'John Mallory', 'Carla Nunes', 'Peter Vance', 'Lucia Ferraz', 'Tom Becker']
+  const row = (i) => JSON.stringify({ messages: [
+    { role: 'system', content: sys },
+    { role: 'user', content: `Document:\nThe Licensee, ${names[i % names.length]}, signed clause ${i + 1}.` },
+    { role: 'assistant', content: JSON.stringify({ entities: [{ text: names[i % names.length], category: 'PersonName' }] }) }
+  ] })
+  writeFileSync(join(dir, 'train.jsonl'), Array.from({ length: 12 }, (_, i) => row(i)).join('\n') + '\n')
+  writeFileSync(join(dir, 'val.jsonl'), Array.from({ length: 3 }, (_, i) => row(i + 12)).join('\n') + '\n')
+  const load = await rpc('loadModel', { path: ftModel, type: 'llm', config: { ctx_size: 512 } })
+  assert.ok(load.result, JSON.stringify(load.error))
+  const out = join(dir, 'adapter.gguf')
+  let t = Date.now()
+  const before = events.length
+  const ft = await rpc('finetune', {
+    modelId: load.result.modelId,
+    trainPath: join(dir, 'train.jsonl'),
+    validationPath: join(dir, 'val.jsonl'),
+    outputPath: out,
+    options: { numberOfEpochs: 1, contextLength: 128, batchSize: 64, microBatchSize: 64, learningRate: 1e-4 }
+  })
+  assert.ok(ft.result, JSON.stringify(ft.error))
+  const progress = events.slice(before).filter((e) => e.event === 'progress' && e.data && typeof e.data.step === 'number')
+  console.log(`finetune ${Date.now() - t} ms, ${progress.length} progress events, adapter ${statSync(out).size} bytes, stats`, JSON.stringify(ft.result.stats))
+  assert.ok(progress.length > 0, 'finetune progress events')
+  assert.ok(statSync(out).size > 1000, 'adapter written')
+  assert.ok(!existsSync(join(cacheDir, 'finetune-checkpoints')), 'checkpoints removed')
+  await rpc('unloadModel', { modelId: load.result.modelId })
+  t = Date.now()
+  const withLora = await rpc('loadModel', { path: ftModel, type: 'llm', config: { ctx_size: 512, lora: out } })
+  assert.ok(withLora.result, JSON.stringify(withLora.error))
+  const done = await rpc('complete', {
+    modelId: withLora.result.modelId,
+    messages: [{ role: 'system', content: sys }, { role: 'user', content: 'Document:\nThe Licensee, Maria Lopes, signed it.' }],
+    generationParams: { temp: 0, predict: 48, reasoning_budget: 0 }
+  })
+  assert.ok(done.result, JSON.stringify(done.error))
+  console.log(`adapter load + complete ${Date.now() - t} ms`)
+  await rpc('unloadModel', { modelId: withLora.result.modelId })
+  // Cancel a running finetune.
+  const load2 = await rpc('loadModel', { path: ftModel, type: 'llm', config: { ctx_size: 512 } })
+  const long = call('finetune', {
+    modelId: load2.result.modelId,
+    trainPath: join(dir, 'train.jsonl'),
+    validationPath: join(dir, 'val.jsonl'),
+    outputPath: join(dir, 'cancelled.gguf'),
+    options: { numberOfEpochs: 20, contextLength: 128, batchSize: 64, microBatchSize: 64 }
+  })
+  await new Promise((resolve) => setTimeout(resolve, 3000))
+  await rpc('cancel', { target: long.id })
+  const lr = await long.reply
+  assert.equal(lr.error && lr.error.code, 'CANCELLED')
+  await new Promise((resolve) => setTimeout(resolve, 5000))
+  const after = await rpc('complete', {
+    modelId: load2.result.modelId,
+    messages: [{ role: 'user', content: 'Say hi.' }],
+    generationParams: { temp: 0, predict: 8, reasoning_budget: 0 }
+  })
+  assert.ok(after.result, `inference after a cancelled finetune: ${JSON.stringify(after.error)}`)
+  console.log('finetune cancel ok')
+  await rpc('unloadModel', { modelId: load2.result.modelId })
+} else {
+  console.log('skip finetune run (set QVAC_LLM_FT to a Qwen3 Q8_0 .gguf)')
 }
 
 const embedModel = process.env.QVAC_EMBED

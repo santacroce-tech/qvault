@@ -17,7 +17,7 @@ globalThis.process = process
 import fs from 'bare-fs'
 import path from 'bare-path'
 
-const SIDECAR_VERSION = '0.1.0'
+const SIDECAR_VERSION = '0.2.0'
 const INFERENCE_VERSION = '0.21.0'
 const PROTOCOL = 1
 
@@ -158,6 +158,83 @@ function sanitizeConfig (type, config) {
   return out
 }
 
+// ── finetune (Phase 5) ───────────────────────────────────────────────────
+// LoRA SFT on a loaded LLM. Datasets and the adapter are local files the
+// app wrote into its own data folder; the paths are validated like model
+// paths. Numeric options are allow-listed with bounds. `assistantLossOnly`
+// is always on (chat SFT), `checkpointSaveDir` is always inside this
+// process's cache dir (QVAC's default is ./checkpoints relative to the
+// working directory), and no chat-template file can be passed.
+const FINETUNE_OPTIONS = {
+  numberOfEpochs: { int: true, min: 1, max: 20 },
+  learningRate: { min: 1e-7, max: 1e-2 },
+  lrMin: { min: 1e-9, max: 1e-2 },
+  contextLength: { int: true, min: 64, max: 4096 },
+  batchSize: { int: true, min: 8, max: 4096 },
+  microBatchSize: { int: true, min: 8, max: 4096 },
+  loraRank: { int: true, min: 1, max: 64 },
+  loraAlpha: { min: 0.1, max: 256 },
+  loraSeed: { int: true, min: 0, max: 2 ** 31 - 1 },
+  warmupRatio: { min: 0, max: 0.5 },
+  weightDecay: { min: 0, max: 1 }
+}
+const LR_SCHEDULERS = ['constant', 'cosine', 'linear']
+const LORA_MODULE_RE = /^(attn_q|attn_k|attn_v|attn_o|attn_output|ffn_gate|ffn_up|ffn_down)(,(attn_q|attn_k|attn_v|attn_o|attn_output|ffn_gate|ffn_up|ffn_down))*$/
+
+function requireDatasetFile (p, what) {
+  requireLocalPath(p, what)
+  if (!p.endsWith('.jsonl')) throw new ProtocolError('BAD_PARAMS', `${what} must be a .jsonl file`)
+  return p
+}
+
+function requireOutputFile (p, what, ext) {
+  if (typeof p !== 'string' || p.length === 0) throw new ProtocolError('BAD_PARAMS', `${what} must be a non-empty string`)
+  if (SCHEME_RE.test(p) || p.startsWith('registry:') || p.startsWith('pear:')) {
+    throw new ProtocolError('BAD_PARAMS', `${what}: remote/registry targets are not allowed`)
+  }
+  if (!path.isAbsolute(p)) throw new ProtocolError('BAD_PARAMS', `${what} must be an absolute path`)
+  if (ext && !p.endsWith(ext)) throw new ProtocolError('BAD_PARAMS', `${what} must end with ${ext}`)
+  if (!fs.existsSync(path.dirname(p))) throw new ProtocolError('BAD_PARAMS', `${what}: parent directory does not exist`)
+  return p
+}
+
+function sanitizeFinetuneOptions (opts) {
+  if (opts == null) opts = {}
+  if (typeof opts !== 'object' || Array.isArray(opts)) throw new ProtocolError('BAD_PARAMS', 'options must be an object')
+  const out = {}
+  for (const [k, v] of Object.entries(opts)) {
+    if (k === 'lrScheduler') {
+      if (!LR_SCHEDULERS.includes(v)) throw new ProtocolError('BAD_PARAMS', 'options.lrScheduler must be constant|cosine|linear')
+      out[k] = v
+      continue
+    }
+    if (k === 'loraModules') {
+      if (typeof v !== 'string' || !LORA_MODULE_RE.test(v)) throw new ProtocolError('BAD_PARAMS', 'options.loraModules is not an allowed module list')
+      out[k] = v
+      continue
+    }
+    const rule = FINETUNE_OPTIONS[k]
+    if (!rule) throw new ProtocolError('BAD_PARAMS', `options key not allowed: ${k}`)
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < rule.min || v > rule.max || (rule.int && !Number.isInteger(v))) {
+      throw new ProtocolError('BAD_PARAMS', `options.${k} out of range`)
+    }
+    out[k] = v
+  }
+  if (out.batchSize != null && out.microBatchSize != null &&
+      (out.microBatchSize > out.batchSize || out.batchSize % out.microBatchSize !== 0)) {
+    throw new ProtocolError('BAD_PARAMS', 'options.batchSize must be a multiple of options.microBatchSize')
+  }
+  // ggml's AdamW asserts that the learning rate is > 0; QVAC's cosine/linear
+  // schedulers decay to lrMin, which defaults to 0, and the native assertion
+  // aborts the whole process on the last step (seen with 0.55.0). Keep the
+  // floor strictly positive.
+  const lr = out.learningRate ?? 1e-4
+  if (out.lrMin == null || out.lrMin <= 0) out.lrMin = lr / 100
+  if (out.lrMin > lr) throw new ProtocolError('BAD_PARAMS', 'options.lrMin must not exceed options.learningRate')
+  if (out.warmupRatio != null) out.warmupRatioSet = true
+  return out
+}
+
 function requireString (v, what) {
   if (typeof v !== 'string' || v.length === 0) throw new ProtocolError('BAD_PARAMS', `${what} must be a non-empty string`)
   return v
@@ -195,7 +272,8 @@ const methods = {
       sidecar: SIDECAR_VERSION,
       inference: INFERENCE_VERSION,
       platform: `${process.platform}-${process.arch}`,
-      plugins: ['ocr', 'llm', 'embeddings']
+      plugins: ['ocr', 'llm', 'embeddings'],
+      features: ['finetune']
     }
   },
 
@@ -311,6 +389,65 @@ const methods = {
     ctx.entry.qvacRequestId = p.requestId
     const out = await p
     return { embedding: out.embedding }
+  },
+
+  async finetune (params, ctx) {
+    const modelId = requireString(params.modelId, 'modelId')
+    const trainPath = requireDatasetFile(params.trainPath, 'trainPath')
+    const validationPath = requireDatasetFile(params.validationPath, 'validationPath')
+    if (validationPath === trainPath) throw new ProtocolError('BAD_PARAMS', 'validationPath must differ from trainPath')
+    const outputPath = requireOutputFile(params.outputPath, 'outputPath', '.gguf')
+    const options = sanitizeFinetuneOptions(params.options)
+    // Checkpoints stay inside the cache dir; a fresh dir per run so a stale
+    // pause checkpoint can never be resumed into a new run.
+    const checkpointSaveDir = path.join(cacheDir, 'finetune-checkpoints')
+    try { fs.rmSync(checkpointSaveDir, { recursive: true, force: true }) } catch {}
+    fs.mkdirSync(checkpointSaveDir, { recursive: true })
+    ctx.entry.modelId = modelId
+    ctx.entry.kind = 'finetune'
+    const started = Date.now()
+    const handle = sdk.finetune({
+      modelId,
+      operation: 'start',
+      options: {
+        ...options,
+        trainDatasetDir: trainPath,
+        validation: { type: 'dataset', path: validationPath },
+        outputParametersDir: outputPath,
+        assistantLossOnly: true,
+        checkpointSaveDir,
+        checkpointSaveSteps: 0
+      }
+    })
+    try {
+      for await (const p of handle.progressStream) {
+        if (ctx.entry.cancelled) break
+        send({
+          event: 'progress',
+          id: ctx.id,
+          data: {
+            isTrain: !!p.is_train,
+            step: p.global_steps,
+            epoch: p.current_epoch,
+            batch: p.current_batch,
+            totalBatches: p.total_batches,
+            loss: Number.isFinite(p.loss) ? p.loss : null,
+            accuracy: Number.isFinite(p.accuracy) ? p.accuracy : null,
+            elapsedMs: p.elapsed_ms,
+            etaMs: p.eta_ms
+          }
+        })
+      }
+      const res = await handle.result
+      logMeta(`finetune ${res && res.status} in ${Date.now() - started} ms`)
+      if (!res || res.status !== 'COMPLETED') {
+        throw new ProtocolError(res && res.status === 'CANCELLED' ? 'CANCELLED' : 'INTERNAL', `finetune ended with status ${res && res.status}`)
+      }
+      if (!fs.existsSync(outputPath)) throw new ProtocolError('INTERNAL', 'finetune completed but wrote no adapter')
+      return { status: res.status, stats: res.stats || null, durationMs: Date.now() - started }
+    } finally {
+      try { fs.rmSync(checkpointSaveDir, { recursive: true, force: true }) } catch {}
+    }
   },
 
   async assessFit (params) {
