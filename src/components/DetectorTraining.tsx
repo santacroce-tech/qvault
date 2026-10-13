@@ -22,6 +22,10 @@ import {
   type FinetuneStatus,
 } from "../lib/tauri-commands";
 
+// Measured training time (2 passes, 36 passages from 12 documents) and peak
+// memory on an Apple M4 Pro with Metal; docs/qvac-integration.md §13.4.
+const MEASURED = { small: "14 min", large: "36 min", memSmall: "1.9 GB", memLarge: "3.1 GB" };
+
 const pct = (x: number) => `${(100 * x).toFixed(1)}`;
 
 function formatBytes(n: number): string {
@@ -306,7 +310,7 @@ export default function DetectorTraining() {
               ? t("training.baseUntrainable", { reason: status.baseUntrainable })
               : t("training.baseModel", { model: status.baseModelName ?? status.baseModel ?? "" })}
           </p>
-          <p className="text-xs text-gray-500">{t("training.hardware")}</p>
+          <p className="text-xs text-gray-500">{t("training.hardware", MEASURED)}</p>
 
           <div className="flex flex-wrap gap-2">
             <button

@@ -459,12 +459,28 @@ fn finetune_measure() {
         let st = e.trainer.run_training(&e.db, &params, emit_with(Arc::clone(&mem.phase), log)).unwrap();
         let total_ms = t.elapsed().as_millis() as u64;
         let peaks = mem.finish();
+        // Optional: the trained adapter used with the default prompt (with
+        // its worked examples) instead of the one it was trained on.
+        if std::env::var("QVAULT_FT_ALT_PROMPT").is_ok() {
+            if let Some(aid) = &st.adapter_id {
+                let load = app_lib::qvac::AdapterLoad { id: aid.clone(), path: e.svc.adapters.adapter_path(aid).unwrap() };
+                let mut s = e.svc.layer3_session(model, Some(load)).unwrap();
+                s.prompt = llm_scanner::DEFAULT_PROMPT;
+                let r = app_lib::finetune::evaluate::run(&ds.validation_pages, &s, &|_, _| {}, &|| false).unwrap();
+                let m = r.metrics();
+                eprintln!(
+                    "ALT-PROMPT {} adapter + p3 held-out L1+2+3 P/R/F1 {:.1}/{:.1}/{:.1} L3 F1 {:.1}",
+                    model, 100.0 * m.combined.precision, 100.0 * m.combined.recall, 100.0 * m.combined.f1, 100.0 * m.layer3.f1
+                );
+            }
+        }
         let run = e.db.get_finetune_runs(1).unwrap().remove(0);
         let metrics = run.metrics.clone().unwrap_or_default();
         let r = ModelResult {
             model: model.into(),
             params: serde_json::to_value(&params).unwrap(),
-            dataset: serde_json::to_value(&ds.stats).unwrap(),
+            // After the measured token counts (the context actually used).
+            dataset: if metrics["dataset"].is_null() { serde_json::to_value(&ds.stats).unwrap() } else { metrics["dataset"].clone() },
             validation_documents: ds.validation_documents.iter().cloned().collect(),
             outcome: st.outcome.clone(),
             evaluation: st.evaluation.clone(),
@@ -522,4 +538,37 @@ fn finetune_measure() {
     std::fs::write(out.join(format!("{}.md", name)), &md).unwrap();
     std::fs::write(out.join(format!("{}.json", name)), serde_json::to_vec_pretty(&json!({"results": results})).unwrap()).unwrap();
     eprintln!("{}", md);
+}
+
+/// Ablation for §13: the base model with the adapter's prompt (no worked
+/// examples) vs the default prompt, on the same held-out pages, without any
+/// training. Separates the prompt's effect from the adapter's.
+#[test]
+fn finetune_prompt_ablation() {
+    if std::env::var("QVAULT_FT_EVAL").map(|v| v != "1").unwrap_or(true) {
+        eprintln!("skipping: set QVAULT_FT_EVAL=1 and QVAC_MODELS_DIR to run");
+        return;
+    }
+    let models = std::env::var("QVAULT_FT_MODELS").unwrap_or_else(|_| "qwen3-0.6b-q8_0,qwen3-1.7b-q8_0".into());
+    for model in models.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let e = env(&models_dir(), model);
+        simulate_history(&e.db);
+        let ds = e.trainer.dataset(&e.db).unwrap();
+        for prompt in [llm_scanner::DEFAULT_PROMPT, llm_scanner::PromptVersion::Lora] {
+            let mut s = e.svc.layer3_session(model, None).unwrap();
+            s.prompt = prompt;
+            let r = app_lib::finetune::evaluate::run(&ds.validation_pages, &s, &|_, _| {}, &|| false).unwrap();
+            let m = r.metrics();
+            eprintln!(
+                "ABLATION {} prompt={} held-out L1+2+3 P/R/F1 {:.1}/{:.1}/{:.1} L3 F1 {:.1} ({:.0}s)",
+                model,
+                prompt.id(),
+                100.0 * m.combined.precision,
+                100.0 * m.combined.recall,
+                100.0 * m.combined.f1,
+                100.0 * m.layer3.f1,
+                r.seconds
+            );
+        }
+    }
 }
