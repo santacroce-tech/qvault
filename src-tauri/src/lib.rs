@@ -24,6 +24,9 @@ pub struct AppState {
     /// QVAC sidecar + Model Manager (desktop only).
     #[cfg(desktop)]
     pub qvac: Arc<qvac::QvacService>,
+    /// Detector training runs (Phase 5, desktop only).
+    #[cfg(desktop)]
+    pub finetune: Arc<finetune::job::Trainer>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -63,6 +66,8 @@ pub fn run() {
                 svc.start_idle_reaper();
                 svc
             };
+            #[cfg(desktop)]
+            let trainer = Arc::new(finetune::job::Trainer::new(&app_data, Arc::clone(&qvac)));
 
             app.manage(AppState {
                 db,
@@ -70,6 +75,8 @@ pub fn run() {
                 ocr_runs: ocr::OcrRuns::default(),
                 #[cfg(desktop)]
                 qvac,
+                #[cfg(desktop)]
+                finetune: trainer,
             });
 
             // `Qvault --qvac-self-test <models dir>`: exercise the bundled
@@ -154,6 +161,30 @@ pub fn run() {
             commands::ai::ai_open_manual_download,
             #[cfg(desktop)]
             commands::ai::ai_set_entity_embeddings,
+            #[cfg(desktop)]
+            commands::finetune::ft_status,
+            #[cfg(desktop)]
+            commands::finetune::ft_set_opt_in,
+            #[cfg(desktop)]
+            commands::finetune::ft_preview_dataset,
+            #[cfg(desktop)]
+            commands::finetune::ft_start_training,
+            #[cfg(desktop)]
+            commands::finetune::ft_cancel,
+            #[cfg(desktop)]
+            commands::finetune::ft_evaluate_adapter,
+            #[cfg(desktop)]
+            commands::finetune::ft_activate_adapter,
+            #[cfg(desktop)]
+            commands::finetune::ft_deactivate_adapter,
+            #[cfg(desktop)]
+            commands::finetune::ft_delete_adapter,
+            #[cfg(desktop)]
+            commands::finetune::ft_export_adapter,
+            #[cfg(desktop)]
+            commands::finetune::ft_inspect_adapter,
+            #[cfg(desktop)]
+            commands::finetune::ft_import_adapter,
             commands::entities::regroup_entities,
             commands::entities::get_entity_groups,
             commands::entities::get_entity_proposals,
@@ -171,6 +202,7 @@ pub fn run() {
         #[cfg(desktop)]
         if let tauri::RunEvent::Exit = _event {
             if let Some(state) = _handle.try_state::<AppState>() {
+                state.finetune.cancel();
                 state.qvac.shutdown();
             }
         }

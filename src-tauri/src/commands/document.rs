@@ -193,6 +193,14 @@ pub async fn scan_document_text(
     let layer3_model = layer3.as_ref().map(|s| s.model.clone());
     #[cfg(not(desktop))]
     let layer3_model: Option<String> = None;
+    // Phase 5: the detector adapter in use, or why it was not used.
+    #[cfg(desktop)]
+    let (layer3_adapter, adapter_notice) = (
+        layer3.as_ref().and_then(|s| s.adapter.as_ref().map(|a| a.id.clone())),
+        layer3.as_ref().and_then(|s| s.notice.clone()),
+    );
+    #[cfg(not(desktop))]
+    let (layer3_adapter, adapter_notice): (Option<String>, Option<String>) = (None, None);
     let mut layer3_entities = 0usize;
     let mut layer3_failed_chunks = 0usize;
 
@@ -342,14 +350,16 @@ pub async fn scan_document_text(
             Some(&id),
             "ai_scan",
             Some(&format!(
-                "layer=3 model={} status={} duration_ms={} entities={} pages={} failed_chunks={}{}",
+                "layer=3 model={} adapter={} status={} duration_ms={} entities={} pages={} failed_chunks={}{}{}",
                 layer3_model.as_deref().unwrap_or("-"),
+                layer3_adapter.as_deref().unwrap_or(if adapter_notice.is_some() { "fallback" } else { "-" }),
                 status,
                 layer3_started.elapsed().as_millis(),
                 layer3_entities,
                 pages.len(),
                 layer3_failed_chunks,
                 layer3_skip.as_ref().map(|r| format!(" reason={}", r)).unwrap_or_default(),
+                if adapter_notice.is_some() { " adapter_fallback=true" } else { "" },
             )),
         );
         let _ = app_handle.emit("layer3-status", serde_json::json!({
@@ -358,6 +368,8 @@ pub async fn scan_document_text(
             "reason": layer3_skip.clone().or_else(|| (layer3_failed_chunks > 0)
                 .then(|| format!("{} text chunk(s) could not be analysed", layer3_failed_chunks))),
             "model": layer3_model,
+            "adapter": layer3_adapter,
+            "adapterNotice": adapter_notice,
             "entities": layer3_entities,
             "failedChunks": layer3_failed_chunks,
         }));
@@ -797,8 +809,18 @@ pub async fn reset_app_data(
             DELETE FROM redactions;
             DELETE FROM documents;
             DELETE FROM audit_log;
+            DELETE FROM finetune_runs;
         ")
     }).map_err(|e| format!("DB reset failed: {}", e))?;
+
+    // Detector adapters are derived from the documents: they go too.
+    #[cfg(desktop)]
+    {
+        state.finetune.cancel();
+        let _ = state.qvac.set_active_adapter(None);
+    }
+    let _ = std::fs::remove_dir_all(state.storage_dir.join("adapters"));
+    let _ = std::fs::remove_dir_all(state.storage_dir.join("finetune"));
 
     Ok(())
 }

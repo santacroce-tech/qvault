@@ -428,6 +428,37 @@ pub fn build(docs: &[ReviewedDocument]) -> Dataset {
     Dataset { train, validation, validation_pages, train_documents, validation_documents, stats }
 }
 
+/// Tokens added on top of the measured counts: the assistant turn's chat
+/// markup (Qwen3 adds an empty think block) and rounding.
+pub const MEASURED_MARGIN: usize = 32;
+
+impl Dataset {
+    /// Replace the estimates with token counts measured with the model's
+    /// own tokenizer (`counts[i]` for `train` then `validation`, in order),
+    /// size the context to the longest conversation (+ margin, rounded up
+    /// to a multiple of 128), and drop conversations above [`MAX_CONTEXT`]. QVAC pads
+    /// every conversation to the context length, so a tight context is
+    /// what keeps training time down.
+    pub fn apply_token_counts(&mut self, counts: &[usize]) {
+        assert_eq!(counts.len(), self.train.len() + self.validation.len());
+        let (tc, vc) = counts.split_at(self.train.len());
+        for (e, c) in self.train.iter_mut().zip(tc).chain(self.validation.iter_mut().zip(vc)) {
+            e.est_tokens = c + MEASURED_MARGIN;
+        }
+        let before = self.train.len() + self.validation.len();
+        self.train.retain(|e| e.est_tokens <= MAX_CONTEXT);
+        self.validation.retain(|e| e.est_tokens <= MAX_CONTEXT);
+        self.stats.too_long_dropped += before - self.train.len() - self.validation.len();
+        self.stats.train_examples = self.train.len();
+        self.stats.train_positive = self.train.iter().filter(|e| !e.items.is_empty()).count();
+        self.stats.validation_examples = self.validation.len();
+        let max = self.train.iter().chain(self.validation.iter()).map(|e| e.est_tokens).max().unwrap_or(0);
+        // A multiple of the 128-token training batch: QVAC aborts otherwise
+        // (GGML_ASSERT n_ctx % n_batch == 0).
+        self.stats.context_length = (max.div_ceil(128) * 128).clamp(256, MAX_CONTEXT);
+    }
+}
+
 /// Training context: the longest estimated conversation plus a margin,
 /// rounded up to 128, within [512, MAX_CONTEXT].
 pub fn context_length_for(max_tokens: usize) -> usize {
@@ -566,6 +597,21 @@ pub(crate) mod tests {
         // 150-word chunks of long legal words still fit under the cap
         let long_words = vec!["Arrendamiento"; 150].join(" ");
         assert!(estimate_tokens(&long_words, "{\"entities\":[]}") <= MAX_CONTEXT);
+    }
+
+    #[test]
+    fn measured_token_counts_size_the_context() {
+        let names = ["Ana Ribeiro", "John Mallory", "Carla Nunes", "Peter Vance", "Lucia Ferraz", "Tom Becker"];
+        let docs: Vec<ReviewedDocument> =
+            names.iter().enumerate().map(|(i, n)| doc(&format!("d{}", i), &format!("h{}", i), n, Status::Approved)).collect();
+        let mut ds = build(&docs);
+        let n = ds.train.len() + ds.validation.len();
+        let mut counts = vec![700; n];
+        counts[0] = 3000; // one conversation too long for the cap
+        ds.apply_token_counts(&counts);
+        assert_eq!(ds.stats.too_long_dropped, 1);
+        assert_eq!(ds.train.len() + ds.validation.len(), n - 1);
+        assert_eq!(ds.stats.context_length, 768, "700 + 32 rounded up to a multiple of 128");
     }
 
     #[test]

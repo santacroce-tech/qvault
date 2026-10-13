@@ -98,6 +98,8 @@ console.log('allow-list / path validation ok')
   await bad({ ...ok, options: { learningRate: 0 } }, 'lr zero')
   await bad({ ...ok, options: { loraModules: 'attn_q;rm -rf' } }, 'modules')
   await bad({ ...ok, options: { batchSize: 100, microBatchSize: 64 } }, 'batch multiple')
+  await bad({ ...ok, options: { batchSize: 256, microBatchSize: 256 } }, 'batch above 128')
+  await bad({ ...ok, options: { contextLength: 1472 } }, 'context not a multiple of the batch')
   console.log('finetune validation ok')
 }
 

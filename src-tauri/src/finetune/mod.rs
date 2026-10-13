@@ -12,6 +12,8 @@ pub mod dataset;
 pub mod evaluate;
 pub mod gguf;
 pub mod store;
+#[cfg(desktop)]
+pub mod job;
 
 use serde::Serialize;
 

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::finetune::adapter::{AdapterStore, BaseModel};
 use crate::llm::llm_scanner::{self, Layer3Engine, Layer3Error, PromptVersion};
 use catalog::{CatalogModel, ModelPurpose};
 use client::{CallOptions, CancelToken, ClientConfig, QvacClient, QvacError, SpawnSpec};
@@ -40,6 +41,11 @@ const EMBED_BATCH: usize = 64;
 const LLM_CTX: u64 = 4096;
 const LLM_PREDICT: u64 = 512;
 const LLM_SEED: u64 = 42;
+/// A LoRA training run on a small model takes minutes; this only guards
+/// against a hung engine (the user can cancel at any time).
+const FINETUNE_TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+/// Key suffix for an LLM loaded with an adapter in the load cache.
+const LORA_KEY: &str = "+lora:";
 
 /// Where the bundled sidecar lives.
 #[derive(Debug, Clone)]
@@ -88,6 +94,13 @@ pub struct AiSettings {
     /// `None` = on.
     #[serde(default)]
     pub entity_embeddings: Option<bool>,
+    /// Phase 5: the user opted in to training the detector on their own
+    /// review decisions. `None` = never asked (off).
+    #[serde(default)]
+    pub finetune_opt_in: Option<bool>,
+    /// Phase 5: the LoRA adapter Layer 3 uses (id in the adapter store).
+    #[serde(default)]
+    pub active_adapter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -155,6 +168,11 @@ pub struct Capabilities {
     pub entity_embeddings_enabled: bool,
     /// Embeddings will be used for grouping (installed, enabled, engine usable).
     pub embedding_ready: bool,
+    /// Phase 5: the active detector adapter, when one is set.
+    pub active_adapter: Option<String>,
+    /// Why the active adapter was not used in the last scan (e.g. it failed
+    /// to load and the base model ran instead).
+    pub adapter_notice: Option<String>,
     pub models: Vec<ModelInfo>,
     /// Physical memory of this computer, when it can be read (macOS, Linux).
     pub system_memory: Option<u64>,
@@ -193,6 +211,45 @@ pub struct QvacService {
     /// One OCR request at a time: results of concurrent requests on one OCR
     /// model must never be able to cross (see `discard_engine_after_abandoned_ocr`).
     ocr_lock: Mutex<()>,
+    /// Phase 5: LoRA adapters for Layer 3.
+    pub adapters: AdapterStore,
+    /// A training or evaluation run holds the LLM exclusively; Layer 3 is
+    /// skipped for scans meanwhile.
+    training: AtomicBool,
+    /// Layer 3 sessions alive (scans in progress, self-test, evaluation).
+    l3_sessions: Arc<AtomicUsize>,
+    /// Last reason the active adapter could not be used (shown in the UI).
+    adapter_notice: Mutex<Option<String>>,
+}
+
+/// An adapter to load with a Layer 3 model.
+#[derive(Debug, Clone)]
+pub struct AdapterLoad {
+    pub id: String,
+    pub path: PathBuf,
+}
+
+/// Held for the duration of a training or evaluation run (see
+/// [`QvacService::begin_exclusive`]).
+pub struct ExclusiveGuard(Arc<QvacService>);
+impl Drop for ExclusiveGuard {
+    fn drop(&mut self) {
+        self.0.training.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Counts a live Layer 3 session.
+struct SessionCount(Arc<AtomicUsize>);
+impl SessionCount {
+    fn new(c: &Arc<AtomicUsize>) -> Self {
+        c.fetch_add(1, Ordering::SeqCst);
+        SessionCount(Arc::clone(c))
+    }
+}
+impl Drop for SessionCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Physical memory, for the Model Manager's pre-download estimate (the
@@ -252,6 +309,10 @@ impl QvacService {
             active: AtomicUsize::new(0),
             reaper_started: AtomicBool::new(false),
             ocr_lock: Mutex::new(()),
+            adapters: AdapterStore::new(app_data),
+            training: AtomicBool::new(false),
+            l3_sessions: Arc::new(AtomicUsize::new(0)),
+            adapter_notice: Mutex::new(None),
         }
     }
 
@@ -299,6 +360,97 @@ impl QvacService {
         }
         let m = catalog::embedding_model();
         self.store.is_installed(m).then(|| m.id.to_string())
+    }
+
+    pub fn finetune_opt_in(&self) -> bool {
+        self.settings.lock().unwrap().finetune_opt_in == Some(true)
+    }
+
+    pub fn set_finetune_opt_in(&self, enabled: bool) -> Result<(), String> {
+        let mut s = self.settings.lock().unwrap();
+        s.finetune_opt_in = Some(enabled);
+        self.save_settings(&s)
+    }
+
+    pub fn active_adapter(&self) -> Option<String> {
+        self.settings.lock().unwrap().active_adapter.clone()
+    }
+
+    /// Set (or clear: rollback to the base model) the adapter Layer 3 uses.
+    /// The caller checks that an adapter may be activated.
+    pub fn set_active_adapter(&self, id: Option<String>) -> Result<(), String> {
+        if let Some(a) = &id {
+            if self.adapters.get(a).is_none() {
+                return Err("adapter not found".into());
+            }
+        }
+        let mut s = self.settings.lock().unwrap();
+        s.active_adapter = id;
+        self.save_settings(&s)?;
+        drop(s);
+        *self.adapter_notice.lock().unwrap() = None;
+        self.unload_all_llms();
+        Ok(())
+    }
+
+    pub fn adapter_notice(&self) -> Option<String> {
+        self.adapter_notice.lock().unwrap().clone()
+    }
+
+    pub fn is_training(&self) -> bool {
+        self.training.load(Ordering::SeqCst)
+    }
+
+    /// Take the LLM for a training or evaluation run: new scans skip
+    /// Layer 3 until the guard is dropped. Refused while a scan with
+    /// Layer 3 is in progress (its model would be unloaded under it) or
+    /// another run holds it.
+    pub fn begin_exclusive(self: &Arc<Self>) -> Result<ExclusiveGuard, String> {
+        if self.training.swap(true, Ordering::SeqCst) {
+            return Err("a training or evaluation run is already in progress".into());
+        }
+        if self.l3_sessions.load(Ordering::SeqCst) > 0 {
+            self.training.store(false, Ordering::SeqCst);
+            return Err("a scan with AI detection is in progress; try again when it has finished".into());
+        }
+        Ok(ExclusiveGuard(Arc::clone(self)))
+    }
+
+    /// Installed LLMs an adapter can be applied to (catalog and custom),
+    /// with the SHA-256 they were accepted with.
+    pub fn base_models(&self) -> Vec<BaseModel> {
+        let mut out = Vec::new();
+        for m in catalog::CATALOG.iter().filter(|m| m.purpose == ModelPurpose::Llm) {
+            if let Some(p) = self.store.installed_path(m.id) {
+                out.push(BaseModel { id: m.id.into(), name: m.name.into(), sha256: m.sha256.into(), path: p });
+            }
+        }
+        for c in self.store.custom_models() {
+            if let Some(p) = self.store.installed_path(&c.id) {
+                out.push(BaseModel { id: c.id.clone(), name: c.name.clone(), sha256: c.sha256.clone(), path: p });
+            }
+        }
+        out
+    }
+
+    /// The adapter Layer 3 should use with `model`: the active one, if it
+    /// was made for that model's file (by SHA-256) and still verifies.
+    pub fn adapter_for(&self, model: &str) -> Result<Option<AdapterLoad>, String> {
+        let Some(id) = self.active_adapter() else { return Ok(None) };
+        let m = self.adapters.get(&id).ok_or_else(|| "the active detector adapter is missing".to_string())?;
+        let sha = self.expected_sha(model).unwrap_or_default();
+        if !sha.eq_ignore_ascii_case(&m.base_model_sha256) {
+            return Err(format!("the active detector adapter was made for {}, not the selected model", m.base_model_name));
+        }
+        let key = format!("adapter:{}", id);
+        let path = if self.verified.lock().unwrap().contains(&key) {
+            self.adapters.adapter_path(&id).ok_or("the active detector adapter is missing")?
+        } else {
+            let p = self.adapters.verify(&id).map_err(|e| e.to_string())?;
+            self.verified.lock().unwrap().insert(key);
+            p
+        };
+        Ok(Some(AdapterLoad { id, path }))
     }
 
     pub fn set_layer3(&self, enabled: bool, model: Option<String>) -> Result<(), String> {
@@ -456,10 +608,20 @@ impl QvacService {
     /// Load a model (cached per sidecar generation). Returns the QVAC model
     /// id and, when a load actually happened, how long it took.
     fn ensure_loaded(&self, id: &str) -> Result<(String, Option<Duration>), QvacError> {
+        self.ensure_loaded_with(id, None)
+    }
+
+    /// Load a model, optionally an LLM with a LoRA adapter (cached under
+    /// its own key, so base and adapted instances never get mixed up).
+    fn ensure_loaded_with(&self, id: &str, adapter: Option<&AdapterLoad>) -> Result<(String, Option<Duration>), QvacError> {
         let client = self.client()?;
         let gen_now = client.generation();
+        let key = match adapter {
+            Some(a) => format!("{}{}{}", id, LORA_KEY, a.id),
+            None => id.to_string(),
+        };
         if client.is_running() {
-            if let Some((g, qid)) = self.loaded.lock().unwrap().get(id).cloned() {
+            if let Some((g, qid)) = self.loaded.lock().unwrap().get(&key).cloned() {
                 if g == gen_now {
                     return Ok((qid, None));
                 }
@@ -468,7 +630,13 @@ impl QvacService {
         let purpose = models::purpose_of(id);
         let path = self.verified_path(id).map_err(QvacError::Unavailable)?;
         let (type_, config) = match purpose {
-            ModelPurpose::Llm => ("llm", json!({"ctx_size": LLM_CTX, "temp": 0, "predict": LLM_PREDICT})),
+            ModelPurpose::Llm => {
+                let mut c = json!({"ctx_size": LLM_CTX, "temp": 0, "predict": LLM_PREDICT});
+                if let Some(a) = adapter {
+                    c["lora"] = json!(a.path);
+                }
+                ("llm", c)
+            }
             ModelPurpose::OcrRecognizer => {
                 let (det, _) = catalog::ocr_pair();
                 let det_path = self.verified_path(det.id).map_err(QvacError::Unavailable)?;
@@ -492,7 +660,7 @@ impl QvacService {
         // The process may have restarted during the load; record the
         // generation the model now lives in.
         let generation = client.generation();
-        self.loaded.lock().unwrap().insert(id.to_string(), (generation, qid.clone()));
+        self.loaded.lock().unwrap().insert(key, (generation, qid.clone()));
         Ok((qid, Some(started.elapsed())))
     }
 
@@ -506,7 +674,7 @@ impl QvacService {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(id, _)| models::purpose_of(id) == purpose)
+            .filter(|(id, _)| models::purpose_of(id.split(LORA_KEY).next().unwrap_or(id)) == purpose)
             .map(|(id, (_, q))| (id.clone(), q.clone()))
             .collect();
         let running = self.client.lock().unwrap().as_ref().map(|c| c.is_running()).unwrap_or(false);
@@ -552,30 +720,163 @@ impl QvacService {
         if !self.settings().layer3_enabled {
             return Err("disabled".into());
         }
+        if self.is_training() {
+            return Err("the detector is being trained; AI detection resumes when training ends".into());
+        }
         let id = self.layer3_model().ok_or("no AI model installed")?;
         if let Ok(f) = self.assess_fit(&id) {
             if f.verdict == "likely-too-large" {
                 return Err("the selected AI model is too large for this computer's free memory".into());
             }
         }
-        let (_, load_time) = self.ensure_loaded(&id).map_err(|e| e.to_string())?;
+        // The active adapter, with graceful degradation: if it cannot be
+        // used (missing, made for another model, checksum, fails to load)
+        // the base model runs and the reason is reported.
+        let mut notice = None;
+        match self.adapter_for(&id) {
+            Ok(Some(a)) => match self.layer3_session(&id, Some(a.clone())) {
+                Ok(s) => {
+                    *self.adapter_notice.lock().unwrap() = None;
+                    return Ok(s);
+                }
+                Err(e) => {
+                    log::warn!("qvac: detector adapter {} failed to load ({}); using the base model", a.id, e);
+                    notice = Some(format!("the detector adapter could not be loaded ({}); the base model was used", e));
+                }
+            },
+            Ok(None) => {}
+            Err(e) => notice = Some(format!("{}; the base model was used", e)),
+        }
+        *self.adapter_notice.lock().unwrap() = notice.clone();
+        let mut s = self.layer3_session(&id, None)?;
+        s.notice = notice;
+        Ok(s)
+    }
+
+    /// A Layer 3 session for `model`, with an adapter (prompt `p5-lora`) or
+    /// without (the default prompt). Loads the model now.
+    pub fn layer3_session(self: &Arc<Self>, model: &str, adapter: Option<AdapterLoad>) -> Result<Layer3Session, String> {
+        let (_, load_time) = self.ensure_loaded_with(model, adapter.as_ref()).map_err(|e| e.to_string())?;
         Ok(Layer3Session {
             service: Arc::clone(self),
-            model: id.clone(),
+            model: model.to_string(),
             loaded_in: load_time,
             on_tokens: Mutex::new(None),
-            prompt: llm_scanner::DEFAULT_PROMPT,
+            prompt: if adapter.is_some() { PromptVersion::Lora } else { llm_scanner::DEFAULT_PROMPT },
+            adapter,
+            notice: None,
+            _count: SessionCount::new(&self.l3_sessions),
         })
+    }
+
+    /// Number of prompt tokens `messages` render to with `model`'s chat
+    /// template (a one-token completion; QVAC exposes no tokenizer). Used to
+    /// size the training context exactly.
+    pub fn prompt_tokens(&self, model: &str, messages: &[(&str, &str)]) -> Result<u64, String> {
+        let qid = self.ensure_loaded(model).map_err(|e| e.to_string())?.0;
+        let msgs: Vec<Value> = messages.iter().map(|(r, c)| json!({"role": r, "content": c})).collect();
+        let r = self
+            .call(
+                "complete",
+                json!({"modelId": qid, "messages": msgs, "generationParams": {"temp": 0, "predict": 1, "reasoning_budget": 0}}),
+                CallOptions::timeout(COMPLETE_TIMEOUT),
+            )
+            .map_err(|e| e.to_string())?;
+        r.get("stats")
+            .and_then(|s| s.get("promptTokens"))
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "the engine reported no prompt token count".to_string())
+    }
+
+    /// Unload every LLM instance (base and adapted), e.g. between the base
+    /// and adapter halves of an evaluation.
+    pub fn unload_llms(&self) {
+        self.unload_all_llms()
+    }
+
+    /// Run a LoRA fine-tune of `base` in the sidecar. The caller holds
+    /// [`begin_exclusive`](Self::begin_exclusive), so scans skip Layer 3
+    /// meanwhile; other LLM instances are unloaded first. On cancel or
+    /// timeout the sidecar is restarted, so no half-cancelled native job
+    /// can affect what runs next.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finetune(
+        &self,
+        base: &str,
+        train: &Path,
+        validation: &Path,
+        output: &Path,
+        context_length: usize,
+        params: &crate::finetune::TrainParams,
+        on_event: client::EventFn,
+        cancel: CancelToken,
+    ) -> Result<Value, QvacError> {
+        if !self.is_training() {
+            return Err(QvacError::Unavailable("begin_exclusive() must be held while training".into()));
+        }
+        self.unload_all_llms();
+        let path = self.verified_path(base).map_err(QvacError::Unavailable)?;
+        let r = self.call(
+            "loadModel",
+            json!({"path": path, "type": "llm", "config": {"ctx_size": context_length}}),
+            CallOptions { timeout: Some(LOAD_TIMEOUT), cancel: Some(cancel.clone()), on_event: None },
+        )?;
+        let qid = r
+            .get("modelId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| QvacError::Protocol("loadModel returned no modelId".into()))?
+            .to_string();
+        // 128-token batches: with 256 or more, QVAC 0.55.0 hits a ggml
+        // assertion (ggml_can_repeat) while building the backward graph at
+        // longer contexts and the process aborts (measured, §13.2).
+        let micro = 128;
+        let result = self.call(
+            "finetune",
+            json!({
+                "modelId": qid,
+                "trainPath": train,
+                "validationPath": validation,
+                "outputPath": output,
+                "options": {
+                    "numberOfEpochs": params.epochs,
+                    "learningRate": params.learning_rate,
+                    "lrMin": params.learning_rate / 100.0,
+                    "lrScheduler": "cosine",
+                    "contextLength": context_length,
+                    "batchSize": micro,
+                    "microBatchSize": micro,
+                    "loraRank": params.lora_rank,
+                    "loraAlpha": params.lora_alpha,
+                    "loraSeed": params.seed,
+                }
+            }),
+            CallOptions { timeout: Some(FINETUNE_TIMEOUT), cancel: Some(cancel), on_event: Some(on_event) },
+        );
+        match &result {
+            Err(QvacError::Cancelled) | Err(QvacError::Timeout) => {
+                log::info!("qvac: training stopped; restarting the engine");
+                let client = self.client.lock().unwrap().clone();
+                if let Some(c) = client {
+                    c.stop();
+                }
+                self.loaded.lock().unwrap().clear();
+            }
+            _ => {
+                let _ = self.call("unloadModel", json!({"modelId": qid}), CallOptions::timeout(Duration::from_secs(60)));
+            }
+        }
+        result
     }
 
     fn complete_layer3(
         &self,
         model: &str,
+        adapter: Option<&AdapterLoad>,
         prompt: PromptVersion,
         chunk: &str,
         on_event: Option<client::EventFn>,
     ) -> Result<String, Layer3Error> {
-        let qid = match self.ensure_loaded(model) {
+        let qid = match self.ensure_loaded_with(model, adapter) {
             Ok((q, _)) => q,
             Err(QvacError::Unavailable(r)) => return Err(Layer3Error::Fatal(r)),
             Err(e) => return Err(Layer3Error::Chunk(e.to_string())),
@@ -601,7 +902,11 @@ impl QvacService {
             Ok(r) => Ok(r.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string()),
             Err(QvacError::Unavailable(r)) => Err(Layer3Error::Fatal(r)),
             Err(QvacError::Remote { code, message }) if code == "MODEL_NOT_LOADED" => {
-                self.loaded.lock().unwrap().remove(model);
+                let key = match adapter {
+                    Some(a) => format!("{}{}{}", model, LORA_KEY, a.id),
+                    None => model.to_string(),
+                };
+                self.loaded.lock().unwrap().remove(&key);
                 Err(Layer3Error::Chunk(message))
             }
             Err(e) => Err(Layer3Error::Chunk(e.to_string())),
@@ -847,6 +1152,8 @@ impl QvacService {
             embedding_installed: self.store.is_installed(catalog::embedding_model()),
             entity_embeddings_enabled: settings.entity_embeddings != Some(false),
             embedding_ready: self.embedding_model().is_some() && available,
+            active_adapter: settings.active_adapter.clone(),
+            adapter_notice: self.adapter_notice(),
             models: self.list_models(),
             system_memory: system_memory_bytes(),
         }
@@ -1007,6 +1314,9 @@ impl QvacService {
                     loaded_in: None,
                     on_tokens: Mutex::new(None),
                     prompt: llm_scanner::DEFAULT_PROMPT,
+                    adapter: None,
+                    notice: None,
+                    _count: SessionCount::new(&self.l3_sessions),
                 };
                 let report = llm_scanner::scan(&session, sample, 0, &[], None);
                 rep.layer3_model = Some(id);
@@ -1071,6 +1381,12 @@ pub struct Layer3Session {
     on_tokens: Mutex<Option<client::EventFn>>,
     /// Prompt version (the eval harness compares versions).
     pub prompt: PromptVersion,
+    /// The LoRA adapter this session runs with (Phase 5).
+    pub adapter: Option<AdapterLoad>,
+    /// Set when the active adapter could not be used and the base model
+    /// runs instead (graceful degradation; shown to the user).
+    pub notice: Option<String>,
+    _count: SessionCount,
 }
 
 impl Layer3Session {
@@ -1083,7 +1399,7 @@ impl Layer3Session {
 impl Layer3Engine for Layer3Session {
     fn complete(&self, chunk_text: &str) -> Result<String, Layer3Error> {
         let cb = self.on_tokens.lock().unwrap().clone();
-        self.service.complete_layer3(&self.model, self.prompt, chunk_text, cb)
+        self.service.complete_layer3(&self.model, self.adapter.as_ref(), self.prompt, chunk_text, cb)
     }
 }
 
@@ -1109,6 +1425,25 @@ mod tests {
         // Settings persist.
         let again = QvacService::new(&d, None, None);
         assert!(again.settings().layer3_enabled);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn training_run_is_exclusive_and_pauses_layer3() {
+        let d = std::env::temp_dir().join(format!("qvault-excl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let svc = Arc::new(QvacService::new(&d, None, None));
+        svc.set_layer3(true, None).unwrap();
+        let g = svc.begin_exclusive().unwrap();
+        assert!(svc.begin_exclusive().is_err(), "one run at a time");
+        let err = svc.prepare_layer3().err().unwrap();
+        assert!(err.contains("being trained"), "{}", err);
+        drop(g);
+        assert!(!svc.is_training());
+        assert!(svc.prepare_layer3().err().unwrap().contains("no AI model installed"));
+        // A missing active adapter never blocks Layer 3 (base model, with a notice).
+        assert!(svc.set_active_adapter(Some("does-not-exist".into())).is_err());
+        assert!(svc.adapter_for("qwen3-1.7b-q8_0").unwrap().is_none());
         let _ = std::fs::remove_dir_all(d);
     }
 

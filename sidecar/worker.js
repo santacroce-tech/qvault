@@ -170,8 +170,10 @@ const FINETUNE_OPTIONS = {
   learningRate: { min: 1e-7, max: 1e-2 },
   lrMin: { min: 1e-9, max: 1e-2 },
   contextLength: { int: true, min: 64, max: 4096 },
-  batchSize: { int: true, min: 8, max: 4096 },
-  microBatchSize: { int: true, min: 8, max: 4096 },
+  // 128 max: larger batches trip a ggml assertion (process abort) at longer
+  // contexts on @qvac/llm-llamacpp 0.55.0.
+  batchSize: { int: true, min: 8, max: 128 },
+  microBatchSize: { int: true, min: 8, max: 128 },
   loraRank: { int: true, min: 1, max: 64 },
   loraAlpha: { min: 0.1, max: 256 },
   loraSeed: { int: true, min: 0, max: 2 ** 31 - 1 },
@@ -223,6 +225,12 @@ function sanitizeFinetuneOptions (opts) {
   if (out.batchSize != null && out.microBatchSize != null &&
       (out.microBatchSize > out.batchSize || out.batchSize % out.microBatchSize !== 0)) {
     throw new ProtocolError('BAD_PARAMS', 'options.batchSize must be a multiple of options.microBatchSize')
+  }
+  // The training context must be a multiple of the batch size, otherwise
+  // llama.cpp asserts (n_ctx % n_batch == 0) and the process aborts.
+  const batch = out.batchSize ?? 128
+  if (out.contextLength != null && out.contextLength % batch !== 0) {
+    throw new ProtocolError('BAD_PARAMS', 'options.contextLength must be a multiple of options.batchSize (default 128)')
   }
   // ggml's AdamW asserts that the learning rate is > 0; QVAC's cosine/linear
   // schedulers decay to lrMin, which defaults to 0, and the native assertion
