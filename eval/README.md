@@ -206,3 +206,33 @@ The CI test fails when applied / after-review / accepted precision or
 recall or proposal precision drops by more than 1 point below
 `entity-baseline.json`, when a knowledge-base scenario recovers fewer
 labels, or when it adds more than one extra false suggestion.
+
+## Detector fine-tuning (Phase 5)
+
+Results and decisions: [docs/qvac-integration.md §13](../docs/qvac-integration.md#13-phase-5-local-lora-fine-tuning-of-layer-3).
+Code: `../src-tauri/tests/finetune_it.rs`.
+
+A user's review history is simulated from the 16 detection fixtures: every
+fixture becomes a fully reviewed document whose labelled spans (required and
+optional) were approved and whose Layers 1–2 detections that touch no label
+were rejected. The app's own dataset builder then splits it by document (12
+for training, 4 held out), the app's training run fine-tunes the Layer 3
+model with QVAC LoRA, and the base model and the adapter are scored on the
+held-out pages with the scoring rules above (Layers 1+2+3 and Layer 3
+alone). The "synthetic" comparison the app also runs is not independent in
+this simulation (it contains the training documents); use the held-out row.
+
+```sh
+# Opt-in IT: one epoch on Qwen3-0.6B, adapter load, fallback to the base model
+QVAC_SIDECAR_IT=1 QVAC_MODELS_DIR=/path/with/catalog/files \
+cargo test --release --test finetune_it finetune_trains -- --nocapture --test-threads 1
+
+# Measurement: per model, base vs adapter on the held-out documents, training time, peak RSS
+QVAULT_FT_EVAL=1 QVAC_MODELS_DIR=/path/with/catalog/files \
+QVAULT_FT_MODELS=qwen3-0.6b-q8_0,qwen3-1.7b-q8_0 QVAULT_FT_EPOCHS=2 QVAULT_FT_LR=0.0001 \
+QVAULT_EVAL_OUT=../eval/reports QVAULT_FT_TAG=e2 \
+caffeinate -ims cargo test --release --test finetune_it finetune_measure -- --nocapture --test-threads 1
+```
+
+Writes `finetune[-<tag>].{md,json}`. Peak RSS is sampled separately while
+training and while evaluating.

@@ -1,0 +1,145 @@
+{
+  "results": [
+    {
+      "adapter_bytes": 12860512,
+      "dataset": {
+        "approved": 498,
+        "byCategory": {
+          "Address": 25,
+          "BankAccount": 11,
+          "CaseNumber": 6,
+          "ClientId": 13,
+          "CompanyName": 33,
+          "CourtFileNumber": 1,
+          "CreditCard": 6,
+          "Date": 52,
+          "DateOfBirth": 7,
+          "DriversLicense": 4,
+          "Email": 17,
+          "IBAN": 8,
+          "IpAddress": 4,
+          "LicensePlate": 5,
+          "MedicalRecordNumber": 4,
+          "MonetaryAmount": 36,
+          "NationalId": 13,
+          "PassportNumber": 2,
+          "PersonName": 81,
+          "PhoneNumber": 18,
+          "SocialSecurityNumber": 2,
+          "TaxId": 16,
+          "Url": 2
+        },
+        "contextLength": 2048,
+        "documentsPending": 0,
+        "documentsTotal": 16,
+        "documentsUnreviewed": 0,
+        "documentsUsed": 16,
+        "duplicatesDropped": 0,
+        "pagesDroppedUnplaceable": 0,
+        "rejected": 68,
+        "tooLongDropped": 0,
+        "trainDocuments": 12,
+        "trainExamples": 36,
+        "trainPositive": 35,
+        "validationDocuments": 4,
+        "validationExamples": 17,
+        "validationLabels": 132
+      },
+      "error": null,
+      "evaluation": {
+        "evaluatedAt": "2026-10-13T09:56:22.241887+00:00",
+        "passed": false,
+        "reasons": [
+          "f1NotHigher",
+          "recallDropped"
+        ],
+        "synthetic": {
+          "adapter": {
+            "combined": {
+              "f1": 0.8741588576064234,
+              "precision": 0.8574423480083857,
+              "recall": 0.8915401301518439
+            },
+            "coveredRecall": 0.8134490238611713,
+            "layer3": {
+              "f1": 0.5683229813664596,
+              "precision": 1.0,
+              "recall": 0.3969631236442516
+            }
+          },
+          "base": {
+            "combined": {
+              "f1": 0.8878715762637107,
+              "precision": 0.8489065606361829,
+              "recall": 0.93058568329718
+            },
+            "coveredRecall": 0.8503253796095445,
+            "layer3": {
+              "f1": 0.7933543425776768,
+              "precision": 0.9717868338557993,
+              "recall": 0.6702819956616052
+            }
+          },
+          "labels": 461,
+          "pages": 18,
+          "secondsAdapter": 68.741026958,
+          "secondsBase": 113.198668917
+        },
+        "syntheticWarning": true,
+        "validation": {
+          "adapter": {
+            "combined": {
+              "f1": 0.8473177441540578,
+              "precision": 0.8461538461538461,
+              "recall": 0.8484848484848485
+            },
+            "coveredRecall": 0.7424242424242424,
+            "layer3": {
+              "f1": 0.49142857142857144,
+              "precision": 1.0,
+              "recall": 0.32575757575757575
+            }
+          },
+          "base": {
+            "combined": {
+              "f1": 0.8779761904761905,
+              "precision": 0.8489208633093526,
+              "recall": 0.9090909090909091
+            },
+            "coveredRecall": 0.7954545454545454,
+            "layer3": {
+              "f1": 0.7684751312595269,
+              "precision": 0.9879518072289156,
+              "recall": 0.6287878787878788
+            }
+          },
+          "labels": 132,
+          "pages": 6,
+          "secondsAdapter": 14.766551791,
+          "secondsBase": 29.783151791999998
+        }
+      },
+      "model": "qwen3-1.7b-q8_0",
+      "outcome": "rejected",
+      "params": {
+        "epochs": 2,
+        "learningRate": 0.0001,
+        "loraAlpha": 16.0,
+        "loraRank": 8,
+        "seed": 42
+      },
+      "peak_rss_evaluating_mb": 2458,
+      "peak_rss_training_mb": 3074,
+      "total_ms": 2400275,
+      "train_loss": 0.06190785785050442,
+      "train_ms": 2143125,
+      "validation_documents": [
+        "en_demo_pdf",
+        "en_settlement_agreement",
+        "holdout_en_intake_memo",
+        "holdout_es_acta_junta"
+      ],
+      "validation_loss": 0.02044622162550998
+    }
+  ]
+}
