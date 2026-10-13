@@ -270,10 +270,16 @@ export default function DocumentViewer({ documentId, onRedactedPagesReady, advan
   // Listen for the Layer 3 (AI) outcome of a scan
   useEffect(() => {
     setLayer3Notice(null);
-    const unlisten = listen<{ documentId: string; status: string; reason: string | null }>(
+    const unlisten = listen<{ documentId: string; status: string; reason: string | null; adapterNotice?: string | null }>(
       "layer3-status",
       (event) => {
         if (event.payload.documentId === documentId) {
+          // A trained detector (adapter) that could not be used: the base
+          // model ran instead (graceful degradation), and the user is told.
+          if (event.payload.status === "ran" && event.payload.adapterNotice) {
+            setLayer3Notice({ status: "adapterFallback", reason: event.payload.adapterNotice });
+            return;
+          }
           setLayer3Notice(
             event.payload.status === "ran" ? null : { status: event.payload.status, reason: event.payload.reason }
           );
@@ -815,6 +821,8 @@ export default function DocumentViewer({ documentId, onRedactedPagesReady, advan
         <div className="mb-4 text-sm bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2">
           {layer3Notice.status === "skipped"
             ? t('viewer.layer3Skipped', { reason: layer3Notice.reason ?? "" })
+            : layer3Notice.status === "adapterFallback"
+            ? t('viewer.layer3AdapterFallback', { reason: layer3Notice.reason ?? "" })
             : t('viewer.layer3Partial', { reason: layer3Notice.reason ?? "" })}
         </div>
       )}

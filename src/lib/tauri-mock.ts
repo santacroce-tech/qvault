@@ -133,6 +133,34 @@ export async function invoke(cmd: string, args?: any): Promise<any> {
           { id: "qwen2.5-1.5b-instruct-q4_k_m", name: "Qwen2.5 1.5B Instruct (Q4_K_M)", purpose: "llm", size: 1117320736, sha256: "", licence: "Apache-2.0", source: "Hugging Face Qwen/Qwen2.5-1.5B-Instruct-GGUF", downloadable: true, manualUrl: null, installed: false, custom: false, defaultLlm: false, ramNeeded: 0, note: null, download: { received: 402653184, total: 1117320736, active: true, error: null }, fit: null },
         ],
       };
+    case "ft_status": {
+      const cmp = (b: number, a: number) => ({
+        pages: 4, labels: 132, secondsBase: 60, secondsAdapter: 55,
+        base: { combined: { precision: 0.86, recall: b, f1: 0.88 }, layer3: { precision: 0.97, recall: 0.6, f1: 0.74 }, coveredRecall: 0.85 },
+        adapter: { combined: { precision: 0.87, recall: a, f1: 0.9 }, layer3: { precision: 0.96, recall: 0.68, f1: 0.8 }, coveredRecall: 0.88 },
+      });
+      return {
+        optedIn: true,
+        job: { active: false, runId: "", kind: "", stage: "", evalSet: null, evalModel: null, step: 0, totalSteps: 0, epoch: 0, loss: null, etaMs: null, page: 0, pages: 0, elapsedMs: 0, adapterId: null, outcome: null, evaluation: null, error: null },
+        baseModel: "qwen3-1.7b-q8_0",
+        baseModelName: "Qwen3 1.7B (Q8_0)",
+        baseUntrainable: null,
+        activeAdapter: "demo-adapter",
+        adapterNotice: null,
+        adapters: [
+          {
+            id: "demo-adapter", name: "Qwen3 1.7B (Q8_0) · 12 documents · 2026-10-13 10:00", createdAt: "2026-10-13T10:00:00Z",
+            baseModelId: "qwen3-1.7b-q8_0", baseModelName: "Qwen3 1.7B (Q8_0)", baseModelSha256: "", adapterSha256: "", adapterSize: 17432000,
+            origin: "trained", importedAt: null, training: null, reportedEvaluation: null,
+            evaluation: { evaluatedAt: "2026-10-13T10:30:00Z", validation: cmp(0.9, 0.92), synthetic: cmp(0.93, 0.93), passed: true, syntheticWarning: false, reasons: [] },
+            active: true, activatable: true, baseInstalled: true,
+          },
+        ],
+        runs: [],
+        minimums: { documents: 6, validationDocuments: 2, trainExamples: 30, trainPositive: 15, validationLabels: 20 },
+        systemMemory: 17179869184,
+      };
+    }
     case "classify_pdf_pages":
       return (args?.textChars ?? []).map((c: number, page: number) => ({
         page, textChars: c, imageCoverage: 0, needsOcr: c < 32,

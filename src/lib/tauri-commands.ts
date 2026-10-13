@@ -334,6 +334,10 @@ export interface AiCapabilities {
   entityEmbeddingsEnabled: boolean;
   /** Embeddings will be used for entity grouping. */
   embeddingReady: boolean;
+  /** Phase 5: the trained detector adapter Layer 3 uses, if any. */
+  activeAdapter: string | null;
+  /** Why the active adapter was not used in the last scan (base model ran instead). */
+  adapterNotice: string | null;
   models: ModelInfo[];
   /** Physical memory of this computer, when it can be read. */
   systemMemory: number | null;
@@ -403,6 +407,216 @@ export async function setEntityEmbeddings(enabled: boolean): Promise<void> {
 
 export async function runAiSelfTest(): Promise<SelfTestReport> {
   return invoke("ai_self_test");
+}
+
+// Detector training (Phase 5): opt-in LoRA fine-tuning on the user's own
+// review decisions.
+
+export interface Prf {
+  precision: number;
+  recall: number;
+  f1: number;
+}
+
+export interface EvalMetrics {
+  /** Layers 1+2+3 (what the reviewer sees). */
+  combined: Prf;
+  layer3: Prf;
+  coveredRecall: number;
+}
+
+export interface Comparison {
+  pages: number;
+  labels: number;
+  base: EvalMetrics;
+  adapter: EvalMetrics;
+  secondsBase: number;
+  secondsAdapter: number;
+}
+
+export interface AdapterEvaluation {
+  evaluatedAt: string;
+  validation: Comparison | null;
+  synthetic: Comparison | null;
+  passed: boolean;
+  syntheticWarning: boolean;
+  reasons: string[];
+}
+
+export interface AdapterTraining {
+  epochs: number;
+  learningRate: number;
+  loraRank: number;
+  loraAlpha: number;
+  contextLength: number;
+  trainDocuments: number;
+  validationDocuments: number;
+  trainExamples: number;
+  validationExamples: number;
+  durationMs: number;
+  trainLoss: number | null;
+  validationLoss: number | null;
+}
+
+export interface AdapterInfo {
+  id: string;
+  name: string;
+  createdAt: string;
+  baseModelId: string;
+  baseModelName: string;
+  baseModelSha256: string;
+  adapterSha256: string;
+  adapterSize: number;
+  origin: "trained" | "imported";
+  importedAt: string | null;
+  training: AdapterTraining | null;
+  evaluation: AdapterEvaluation | null;
+  reportedEvaluation: AdapterEvaluation | null;
+  active: boolean;
+  activatable: boolean;
+  baseInstalled: boolean;
+}
+
+export interface FinetuneJob {
+  active: boolean;
+  runId: string;
+  kind: "train" | "evaluate" | "";
+  stage: "dataset" | "loading" | "training" | "evaluating" | "done" | "failed" | "cancelled" | "";
+  evalSet: "validation" | "synthetic" | null;
+  evalModel: "base" | "adapter" | null;
+  step: number;
+  totalSteps: number;
+  epoch: number;
+  loss: number | null;
+  etaMs: number | null;
+  page: number;
+  pages: number;
+  elapsedMs: number;
+  adapterId: string | null;
+  outcome: "activated" | "warning" | "rejected" | "kept" | null;
+  evaluation: AdapterEvaluation | null;
+  error: string | null;
+}
+
+export interface FinetuneRun {
+  id: string;
+  kind: string;
+  startedAt: string;
+  finishedAt: string | null;
+  baseModel: string;
+  adapterId: string | null;
+  status: string;
+  outcome: string | null;
+}
+
+export interface FinetuneStatus {
+  optedIn: boolean;
+  job: FinetuneJob;
+  baseModel: string | null;
+  baseModelName: string | null;
+  baseUntrainable: string | null;
+  activeAdapter: string | null;
+  adapterNotice: string | null;
+  adapters: AdapterInfo[];
+  runs: FinetuneRun[];
+  minimums: {
+    documents: number;
+    validationDocuments: number;
+    trainExamples: number;
+    trainPositive: number;
+    validationLabels: number;
+  };
+  systemMemory: number | null;
+}
+
+export interface DatasetStats {
+  documentsTotal: number;
+  documentsUsed: number;
+  documentsPending: number;
+  documentsUnreviewed: number;
+  pagesDroppedUnplaceable: number;
+  approved: number;
+  rejected: number;
+  trainDocuments: number;
+  validationDocuments: number;
+  trainExamples: number;
+  trainPositive: number;
+  validationExamples: number;
+  validationLabels: number;
+  duplicatesDropped: number;
+  tooLongDropped: number;
+  byCategory: Record<string, number>;
+  contextLength: number;
+}
+
+export interface DatasetPreview {
+  stats: DatasetStats;
+  shortfalls: { code: string; have: number; need: number }[];
+  ready: boolean;
+  samples: { excerpt: string; items: { text: string; category: string }[] }[];
+}
+
+export interface AdapterImportPreview {
+  name: string;
+  createdAt: string;
+  origin: string;
+  baseModelId: string;
+  baseModelName: string;
+  adapterSha256: string;
+  adapterSize: number;
+  appVersion: string;
+  training: AdapterTraining | null;
+  reportedEvaluation: AdapterEvaluation | null;
+}
+
+export async function getFinetuneStatus(): Promise<FinetuneStatus> {
+  return invoke("ft_status");
+}
+
+export async function setFinetuneOptIn(enabled: boolean): Promise<void> {
+  return invoke("ft_set_opt_in", { enabled });
+}
+
+export async function previewTrainingData(): Promise<DatasetPreview> {
+  return invoke("ft_preview_dataset");
+}
+
+/** Starts in the background; progress arrives as `finetune-progress` events. */
+export async function startTraining(epochs?: number): Promise<void> {
+  return invoke("ft_start_training", { epochs: epochs ?? null });
+}
+
+export async function cancelTraining(): Promise<boolean> {
+  return invoke("ft_cancel");
+}
+
+export async function evaluateAdapter(id: string): Promise<void> {
+  return invoke("ft_evaluate_adapter", { id });
+}
+
+export async function activateAdapter(id: string, confirmWarning = false): Promise<void> {
+  return invoke("ft_activate_adapter", { id, confirmWarning });
+}
+
+/** One-click rollback to the base model. */
+export async function deactivateAdapter(): Promise<void> {
+  return invoke("ft_deactivate_adapter");
+}
+
+export async function deleteAdapter(id: string): Promise<void> {
+  return invoke("ft_delete_adapter", { id });
+}
+
+export async function exportAdapter(id: string, path: string): Promise<number> {
+  return invoke("ft_export_adapter", { id, path });
+}
+
+export async function inspectAdapterPackage(path: string): Promise<AdapterImportPreview> {
+  return invoke("ft_inspect_adapter", { path });
+}
+
+export async function importAdapterPackage(path: string): Promise<Omit<AdapterInfo, "active" | "activatable" | "baseInstalled">> {
+  return invoke("ft_import_adapter", { path });
 }
 
 // History
