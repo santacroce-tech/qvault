@@ -7,6 +7,7 @@ pub mod pipeline;
 pub mod storage;
 pub mod llm;
 pub mod ocr;
+pub mod scoring;
 #[cfg(desktop)]
 pub mod qvac;
 

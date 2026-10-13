@@ -159,22 +159,6 @@ impl From<&PiiEntity> for Pred {
 /// Predictions for every (fixture, page), in fixture order.
 pub type Predictions = Vec<Vec<Vec<Pred>>>;
 
-const TRIM: &[char] = &[' ', '\t', '\n', '\r', '.', ',', ';', ':'];
-
-fn trimmed(text: &str, start: usize, end: usize) -> (usize, usize) {
-    let s = &text[start..end];
-    let lead = s.len() - s.trim_start_matches(TRIM).len();
-    let tail = s.trim_end_matches(TRIM).len();
-    if tail <= lead {
-        return (start, end);
-    }
-    (start + lead, start + tail)
-}
-
-fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
-    a.0 < b.1 && b.0 < a.1
-}
-
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct Counts {
     pub tp: usize,
@@ -194,65 +178,10 @@ impl Counts {
     }
 }
 
-/// Recall uses label counts (tp_labels / labels); precision uses prediction
-/// counts. They differ when one prediction covers two labels or vice versa.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct Score {
-    pub labels: usize,
-    pub labels_found: usize,
-    pub preds: usize,
-    pub preds_correct: usize,
-}
-
-impl Score {
-    pub fn recall(&self) -> f64 {
-        ratio(self.labels_found, self.labels)
-    }
-    pub fn precision(&self) -> f64 {
-        ratio(self.preds_correct, self.preds)
-    }
-    pub fn f1(&self) -> f64 {
-        let (p, r) = (self.precision(), self.recall());
-        if p + r == 0.0 { 0.0 } else { 2.0 * p * r / (p + r) }
-    }
-    pub fn add(&mut self, o: &Score) {
-        self.labels += o.labels;
-        self.labels_found += o.labels_found;
-        self.preds += o.preds;
-        self.preds_correct += o.preds_correct;
-    }
-}
-
-pub fn ratio(a: usize, b: usize) -> f64 {
-    if b == 0 { 1.0 } else { a as f64 / b as f64 }
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Breakdown {
-    pub exact: Score,
-    pub overlap: Score,
-    /// labels / labels fully covered (letters and digits) by predictions
-    pub covered: (usize, usize),
-    /// labels found (overlap) / of those, found with the right category
-    pub typed: (usize, usize),
-}
-
-impl Breakdown {
-    fn add(&mut self, o: &Breakdown) {
-        self.exact.add(&o.exact);
-        self.overlap.add(&o.overlap);
-        self.covered.0 += o.covered.0;
-        self.covered.1 += o.covered.1;
-        self.typed.0 += o.typed.0;
-        self.typed.1 += o.typed.1;
-    }
-    pub fn covered_recall(&self) -> f64 {
-        ratio(self.covered.1, self.covered.0)
-    }
-    pub fn type_accuracy(&self) -> f64 {
-        ratio(self.typed.1, self.typed.0)
-    }
-}
+// Score, Breakdown and the matching rules live in the app library so the
+// in-app adapter comparison (Phase 5) scores exactly like this harness.
+pub use app_lib::scoring::{ratio, Breakdown, Score};
+use app_lib::scoring::{Label, Prediction};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Miss {
@@ -283,80 +212,42 @@ pub struct Report {
     pub false_positives: Vec<FalsePos>,
 }
 
-fn alnum_covered(text: &str, span: (usize, usize), preds: &[(usize, usize)]) -> bool {
-    text[span.0..span.1].char_indices().all(|(i, c)| {
-        let at = span.0 + i;
-        !c.is_alphanumeric() || preds.iter().any(|p| p.0 <= at && at < p.1)
-    })
-}
-
 pub fn score(fixtures: &[Fixture], preds: &Predictions) -> Report {
     let mut rep = Report::default();
     for (fi, fx) in fixtures.iter().enumerate() {
         for (pi, page) in fx.pages.iter().enumerate() {
-            let text = &page.text;
             let ps = &preds[fi][pi];
-            let p_ranges: Vec<(usize, usize)> = ps.iter().map(|p| (p.start, p.end)).collect();
-            let p_trim: Vec<(usize, usize)> = ps.iter().map(|p| trimmed(text, p.start, p.end)).collect();
-            // labels → recall
-            for s in &page.spans {
-                if s.optional {
-                    continue;
-                }
-                let g = (s.start, s.end);
-                let gt = trimmed(text, s.start, s.end);
-                let hit_overlap: Vec<usize> = (0..ps.len()).filter(|&k| overlaps(p_ranges[k], g)).collect();
-                let hit_exact = (0..ps.len()).any(|k| p_trim[k] == gt);
-                let covered = alnum_covered(text, g, &p_ranges);
-                let typed = hit_overlap.iter().any(|&k| ps[k].category == s.category);
-                let mut b = Breakdown::default();
-                b.exact.labels = 1;
-                b.overlap.labels = 1;
-                b.covered.0 = 1;
-                if hit_exact {
-                    b.exact.labels_found = 1;
-                }
-                if !hit_overlap.is_empty() {
-                    b.overlap.labels_found = 1;
-                    b.typed = (1, typed as usize);
-                }
-                if covered {
-                    b.covered.1 = 1;
-                }
-                rep.overall.add(&b);
-                rep.by_category.entry(s.category.clone()).or_default().add(&b);
-                rep.by_lang.entry(fx.lang.clone()).or_default().add(&b);
-                rep.by_split.entry(fx.split.clone()).or_default().add(&b);
-                if hit_overlap.is_empty() || !covered {
+            let labels: Vec<Label> = page
+                .spans
+                .iter()
+                .map(|s| Label { start: s.start, end: s.end, category: s.category.clone(), optional: s.optional })
+                .collect();
+            let predictions: Vec<Prediction> =
+                ps.iter().map(|p| Prediction { start: p.start, end: p.end, category: p.category.clone() }).collect();
+            let (label_outcomes, pred_outcomes) = app_lib::scoring::score_page(&page.text, &labels, &predictions);
+            for o in label_outcomes {
+                let s = &page.spans[o.label];
+                rep.overall.add(&o.breakdown);
+                rep.by_category.entry(s.category.clone()).or_default().add(&o.breakdown);
+                rep.by_lang.entry(fx.lang.clone()).or_default().add(&o.breakdown);
+                rep.by_split.entry(fx.split.clone()).or_default().add(&o.breakdown);
+                if o.missed || o.partial {
                     rep.false_negatives.push(Miss {
                         fixture: fx.id.clone(),
                         page: pi + 1,
                         category: s.category.clone(),
                         text: s.text.clone(),
-                        kind: if hit_overlap.is_empty() { "missed" } else { "partial" }.into(),
+                        kind: if o.missed { "missed" } else { "partial" }.into(),
                     });
                 }
             }
-            // predictions → precision
-            for (k, p) in ps.iter().enumerate() {
-                let req_o = page.spans.iter().any(|s| !s.optional && overlaps((s.start, s.end), p_ranges[k]));
-                let opt_o = page.spans.iter().any(|s| s.optional && overlaps((s.start, s.end), p_ranges[k]));
-                let req_e = page.spans.iter().any(|s| !s.optional && trimmed(text, s.start, s.end) == p_trim[k]);
-                let opt_e = page.spans.iter().any(|s| s.optional && trimmed(text, s.start, s.end) == p_trim[k]);
-                let mut b = Breakdown::default();
-                if req_o || !opt_o {
-                    b.overlap.preds = 1;
-                    b.overlap.preds_correct = req_o as usize;
-                }
-                if req_e || !(opt_e || (opt_o && !req_o)) {
-                    b.exact.preds = 1;
-                    b.exact.preds_correct = req_e as usize;
-                }
-                rep.overall.add(&b);
-                rep.by_category.entry(p.category.clone()).or_default().add(&b);
-                rep.by_lang.entry(fx.lang.clone()).or_default().add(&b);
-                rep.by_split.entry(fx.split.clone()).or_default().add(&b);
-                if !req_o && !opt_o {
+            for o in pred_outcomes {
+                let p = &ps[o.pred];
+                rep.overall.add(&o.breakdown);
+                rep.by_category.entry(p.category.clone()).or_default().add(&o.breakdown);
+                rep.by_lang.entry(fx.lang.clone()).or_default().add(&o.breakdown);
+                rep.by_split.entry(fx.split.clone()).or_default().add(&o.breakdown);
+                if o.false_positive {
                     rep.false_positives.push(FalsePos {
                         fixture: fx.id.clone(),
                         page: pi + 1,
