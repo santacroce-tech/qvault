@@ -290,46 +290,127 @@ fn finetune_trains_and_loads_adapter() {
     eprintln!("adapter scan: {:?} failed_chunks={}", rep.entities.iter().map(|x| x.text.clone()).collect::<Vec<_>>(), rep.failed_chunks);
     assert!(rep.aborted.is_none());
     drop(session);
+}
 
-    // Graceful degradation 1: an adapter that verifies but cannot be loaded.
-    let bad = e.dir.join("bad.gguf");
-    let mut header = Vec::new();
-    header.extend_from_slice(b"GGUF");
-    header.extend_from_slice(&3u32.to_le_bytes());
-    header.extend_from_slice(&0u64.to_le_bytes());
+/// A LoRA GGUF that passes the import/manifest checks (LoRA header, qwen3).
+/// With `bad_tensor`, it holds one unpaired, wrongly shaped tensor that
+/// llama.cpp refuses; without, it has no tensors (which loads fine).
+fn crafted_adapter(path: &Path, bad_tensor: bool) {
+    let mut h = Vec::new();
+    h.extend_from_slice(b"GGUF");
+    h.extend_from_slice(&3u32.to_le_bytes());
+    h.extend_from_slice(&(bad_tensor as u64).to_le_bytes());
     let kv: [(&str, &str); 3] = [("general.architecture", "qwen3"), ("general.type", "adapter"), ("adapter.type", "lora")];
-    header.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+    h.extend_from_slice(&(kv.len() as u64).to_le_bytes());
     for (k, v) in kv {
-        header.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        header.extend_from_slice(k.as_bytes());
-        header.extend_from_slice(&8u32.to_le_bytes());
-        header.extend_from_slice(&(v.len() as u64).to_le_bytes());
-        header.extend_from_slice(v.as_bytes());
+        h.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        h.extend_from_slice(k.as_bytes());
+        h.extend_from_slice(&8u32.to_le_bytes());
+        h.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        h.extend_from_slice(v.as_bytes());
     }
-    std::fs::write(&bad, &header).unwrap();
-    let mut bm = m.clone();
-    bm.id = "broken-adapter".into();
-    let bm = e.svc.adapters.install(&bad, bm).unwrap();
-    e.svc.set_active_adapter(Some(bm.id.clone())).unwrap();
+    if bad_tensor {
+        let tname = "blk.0.attn_q.weight.lora_a";
+        h.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        h.extend_from_slice(tname.as_bytes());
+        h.extend_from_slice(&2u32.to_le_bytes());
+        h.extend_from_slice(&3u64.to_le_bytes());
+        h.extend_from_slice(&8u64.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes()); // f32
+        h.extend_from_slice(&0u64.to_le_bytes()); // offset
+        while h.len() % 32 != 0 {
+            h.push(0);
+        }
+        h.extend_from_slice(&[0u8; 3 * 8 * 4]);
+    }
+    std::fs::write(path, h).unwrap();
+}
+
+/// Graceful degradation: an adapter that cannot be loaded, or whose file
+/// was changed, never stops Layer 3; the base model runs with a notice.
+#[test]
+fn adapter_failures_fall_back_to_the_base_model() {
+    if std::env::var("QVAC_SIDECAR_IT").map(|v| v != "1").unwrap_or(true) {
+        eprintln!("skipping: set QVAC_SIDECAR_IT=1 and QVAC_MODELS_DIR (with qwen3-0.6b-q8_0.gguf) to run");
+        return;
+    }
+    let model = "qwen3-0.6b-q8_0";
+    let e = env(&models_dir(), model);
+    let cat = app_lib::qvac::catalog::find(model).unwrap();
+    let manifest = |id: &str| adapter::Manifest {
+        format: String::new(),
+        format_version: 0,
+        id: id.into(),
+        name: id.into(),
+        created_at: "2026-10-13T00:00:00Z".into(),
+        base_model_id: model.into(),
+        base_model_name: cat.name.into(),
+        base_model_sha256: cat.sha256.into(),
+        base_architecture: "qwen3".into(),
+        adapter_sha256: String::new(),
+        adapter_size: 0,
+        prompt: "p5-lora".into(),
+        origin: "trained".into(),
+        imported_at: None,
+        training: None,
+        evaluation: None,
+        reported_evaluation: None,
+        app_version: "test".into(),
+    };
+    let sample = "The tenant, Dana Holloway, signed the lease with Acme Holdings LLC.";
+
+    // A well-formed (empty) adapter loads and is used.
+    let ok = e.dir.join("ok.gguf");
+    crafted_adapter(&ok, false);
+    e.svc.adapters.install(&ok, manifest("empty-adapter")).unwrap();
+    e.svc.set_active_adapter(Some("empty-adapter".into())).unwrap();
+    let session = e.svc.prepare_layer3().expect("layer 3");
+    assert_eq!(session.adapter.as_ref().map(|a| a.id.as_str()), Some("empty-adapter"));
+    assert_eq!(session.prompt, llm_scanner::PromptVersion::Lora);
+    assert!(llm_scanner::scan(&session, sample, 0, &[], None).aborted.is_none());
+    drop(session);
+
+    // 1. Verifies, but the engine refuses to load it.
+    let bad = e.dir.join("bad.gguf");
+    crafted_adapter(&bad, true);
+    e.svc.adapters.install(&bad, manifest("broken-adapter")).unwrap();
+    e.svc.set_active_adapter(Some("broken-adapter".into())).unwrap();
     let session = e.svc.prepare_layer3().expect("falls back to the base model");
-    assert!(session.adapter.is_none());
     eprintln!("fallback notice: {:?}", session.notice);
+    assert!(session.adapter.is_none());
     assert!(session.notice.as_deref().unwrap_or("").contains("base model"));
     assert_eq!(session.prompt, llm_scanner::DEFAULT_PROMPT);
-    let rep = llm_scanner::scan(&session, "The tenant, Dana Holloway, signed the lease.", 0, &[], None);
+    let rep = llm_scanner::scan(&session, sample, 0, &[], None);
     assert!(rep.aborted.is_none(), "base model still runs");
+    assert!(!rep.entities.is_empty());
     drop(session);
     assert!(e.svc.capabilities(false).adapter_notice.is_some());
 
-    // Graceful degradation 2: a tampered adapter file (checksum).
-    std::fs::write(e.svc.adapters.dir().join(&adapter_id).join(adapter::ADAPTER), b"tampered").unwrap();
+    // 2. The file changed after install (checksum), in a new session.
+    std::fs::write(e.svc.adapters.dir().join("empty-adapter").join(adapter::ADAPTER), b"tampered").unwrap();
     let fresh = Arc::new(QvacService::new(&e.dir, Some(&models_dir()), Some(sidecar())));
-    fresh.set_active_adapter(Some(adapter_id.clone())).unwrap();
+    fresh.set_active_adapter(Some("empty-adapter".into())).unwrap();
     let session = fresh.prepare_layer3().expect("falls back");
+    eprintln!("tampered notice: {:?}", session.notice);
     assert!(session.adapter.is_none());
     assert!(session.notice.is_some());
     drop(session);
     fresh.shutdown();
+
+    // 3. Made for another model: not applied.
+    let mut other = manifest("other-base");
+    other.base_model_sha256 = "0".repeat(64);
+    e.svc.adapters.install(&ok_copy(&e.dir), other).unwrap();
+    e.svc.set_active_adapter(Some("other-base".into())).unwrap();
+    let session = e.svc.prepare_layer3().expect("falls back");
+    assert!(session.adapter.is_none());
+    assert!(session.notice.as_deref().unwrap_or("").contains("made for"));
+}
+
+fn ok_copy(dir: &Path) -> PathBuf {
+    let p = dir.join("ok2.gguf");
+    crafted_adapter(&p, false);
+    p
 }
 
 #[derive(Default, Clone, serde::Serialize)]
