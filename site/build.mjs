@@ -77,7 +77,7 @@ const UI = {
     download: "Baixar",
     language: "Idioma",
     englishOnly: " (em inglês)",
-    tagline: "Detecção e tarja local de dados pessoais em documentos jurídicos.",
+    tagline: "Detecção e redação local de dados pessoais em documentos jurídicos.",
     license: "Gratuito e de código aberto sob a licença MIT.",
     by: "Um projeto da",
     noTracking: "Este site não usa cookies, analytics nem scripts de terceiros.",
